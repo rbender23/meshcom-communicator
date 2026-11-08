@@ -399,20 +399,26 @@
       else { const d = datePart.split('-'); return `${d[2]}.${d[1]}. ${timePart.slice(0, 5)}`; }
     }
 
+    function isDirectMessage(m) {
+      const d = (m.dst || '').trim().toUpperCase();
+      const s = (m.src || '').split(',')[0].trim().toUpperCase();
+      const myPrefix = MY_CALL.toUpperCase();
+      const isIncomingDM = d.startsWith(myPrefix);
+      const isOutgoingDM = s.startsWith(myPrefix) && d !== '*' && !/^\d+$/.test(d);
+      return isIncomingDM || isOutgoingDM;
+    }
+
     function renderMessages() {
       const filtered = cachedMessages.filter(m => {
         if (currentFilter === 'ALL') return true;
-        if (currentFilter === 'DM') {
-          const d = (m.dst || '').toUpperCase();
-          return d.startsWith('DO5RBB') || d === 'DO5RBB-44' || d === 'DO5RBB-12';
-        }
+        if (currentFilter === 'DM') return isDirectMessage(m);
         return m.dst === currentFilter;
       });
 
       document.getElementById('msgBody').innerHTML = filtered.map(m => {
         let dstClass = 'tg';
         if (m.dst === '*') dstClass = 'broadcast';
-        else if (m.dst.toUpperCase().startsWith('DO5RBB')) dstClass = 'dm';
+        else if (isDirectMessage(m)) dstClass = 'dm';
         const parts = (m.src || '').split(',');
         const origin = parts[0].trim();
         const path = parts.length > 1 ? ',' + parts.slice(1).join(',') : '';
