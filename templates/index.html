@@ -145,8 +145,8 @@
   <div class="box" style="margin-bottom: 15px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
     <input type="text" id="dst" value="{{ default_tg }}" style="width: 130px; margin: 0;" placeholder="Ziel (z.B. 26257)">
     <div style="position: relative; flex-grow: 1; max-width: 600px; min-width: 200px;">
-      <input type="text" id="text" style="width: 100%; box-sizing: border-box; padding-right: 45px; margin: 0;" maxlength="180" placeholder="Nachricht..." onkeydown="if(event.key==='Enter') sendMsg()">
-      <span id="charCount" style="position: absolute; right: 10px; top: 50%; transform: translateY(-50%); font-size: 0.8em; color: #888; pointer-events: none;">180</span>
+      <input type="text" id="text" style="width: 100%; box-sizing: border-box; padding-right: 45px; margin: 0;" maxlength="150" placeholder="Nachricht..." onkeydown="if(event.key==='Enter') sendMsg()">
+      <span id="charCount" style="position: absolute; right: 10px; top: 50%; transform: translateY(-50%); font-size: 0.8em; color: #888; pointer-events: none;">150</span>
     </div>
     <button style="margin: 0;" onclick="sendMsg()">Senden</button>
     {% if wx_enabled %}
@@ -264,7 +264,7 @@
 
     function updateCharCount() {
       const input = document.getElementById('text');
-      const remaining = 180 - input.value.length;
+      const remaining = 150 - input.value.length;
       document.getElementById('charCount').innerText = remaining;
       if (remaining <= 20) { document.getElementById('charCount').style.color = '#e57373'; } 
       else { document.getElementById('charCount').style.color = '#888'; }

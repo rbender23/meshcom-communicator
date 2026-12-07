@@ -481,12 +481,18 @@ def udp_listener():
             try: payload = json.loads(raw)
             except json.JSONDecodeError: continue
 
+            pkt_type = payload.get("type")
+
+            # Reine msg_id-Quittierungen direkt überspringen
+            if pkt_type == "msgid":
+                continue
+
             conn = get_db_connection()
             c = conn.cursor()
 
             # Neues JSON-ACK-Format (ab FW 4.40a):
             # DB-Werte: 0=Kein ACK, 1=Relay(status 0), 2=Gateway(status 1), 3=Empfänger(status 2), 4=Store(status 4), -1=Fehlgeschlagen(status 3)
-            if payload.get("type") == "ack":
+            if pkt_type == "ack":
                 ack_msg_id = str(payload.get("msg_id") or "").strip()
                 if ack_msg_id:
                     try:
@@ -528,7 +534,7 @@ def udp_listener():
             if "," in link_path: save_link_chain(conn, link_path, now)
 
             raw_msg = payload.get("msg", payload.get("text", ""))
-            if raw_msg and payload.get("type") != "pos":
+            if raw_msg and pkt_type != "pos":
                 ack_match = re.match(r"^[\w-]+:ack(\d+)$", raw_msg.strip(), re.IGNORECASE)
                 if ack_match:
                     ack_id = ack_match.group(1)
@@ -550,7 +556,8 @@ def udp_listener():
                         if (not is_local_gateway) or (origin_call == "DO5RBB-44"):
                             should_alert = False
                             alert_title = ""
-                            if dst.upper().startswith("DO5RBB"):
+                            dst_upper = dst.upper()
+                            if dst_upper.startswith(MY_CALL.upper()) or dst_upper == LOCAL_NODE_CALL.upper():
                                 should_alert = True
                                 alert_title = f"MeshCom [DM] {src} ➔ {dst}"
                             elif MY_CALL.upper() in clean_text.upper():
