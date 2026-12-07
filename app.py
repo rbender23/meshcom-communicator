@@ -100,6 +100,8 @@ def init_db():
         except sqlite3.OperationalError: pass
         try: c.execute("ALTER TABLE messages ADD COLUMN ack_id TEXT")
         except sqlite3.OperationalError: pass
+        try: c.execute("ALTER TABLE messages ADD COLUMN msg_id TEXT")
+        except sqlite3.OperationalError: pass
 
         c.execute("""CREATE TABLE IF NOT EXISTS mheard (
             callsign TEXT PRIMARY KEY,
@@ -482,6 +484,26 @@ def udp_listener():
             conn = get_db_connection()
             c = conn.cursor()
 
+            # Neues JSON-ACK-Format (ab FW 4.35+ / 4.41)
+            if payload.get("type") == "ack":
+                ack_msg_id = str(payload.get("msg_id") or "").strip()
+                if ack_msg_id:
+                    try:
+                        status_val = int(payload.get("status", 0))
+                    except (ValueError, TypeError):
+                        status_val = 0
+                    ack_from = str(payload.get("from") or "").strip().upper()
+
+                    c.execute("SELECT dst FROM messages WHERE msg_id = ? ORDER BY id DESC LIMIT 1", (ack_msg_id,))
+                    row = c.fetchone()
+                    msg_dst = (row[0] or "").strip().upper() if row else ""
+
+                    # End-to-End ACK (2 Haken) bei status == 3 oder wenn Absender == Ziel
+                    new_ack_level = 2 if (status_val == 3 or (ack_from and ack_from == msg_dst)) else 1
+                    c.execute("UPDATE messages SET ack = MAX(COALESCE(ack, 0), ?) WHERE msg_id = ?", (new_ack_level, ack_msg_id))
+                    conn.commit()
+                continue
+
             src = payload.get("src", payload.get("from", "Unbekannt"))
             dst = str(payload.get("dst", payload.get("to", "")))
             try: pkt_rssi = float(payload.get("rssi") or 0.0)
@@ -499,15 +521,16 @@ def udp_listener():
                 ack_match = re.match(r"^[\w-]+:ack(\d+)$", raw_msg.strip(), re.IGNORECASE)
                 if ack_match:
                     ack_id = ack_match.group(1)
-                    c.execute("UPDATE messages SET ack = 1 WHERE ack_id = ?", (ack_id,))
+                    c.execute("UPDATE messages SET ack = MAX(COALESCE(ack, 0), 2) WHERE ack_id = ?", (ack_id,))
                     conn.commit()
                 else:
                     msg_id_match = re.search(r"\{(\d+)\}?$", raw_msg.strip())
                     ack_id_val = msg_id_match.group(1) if msg_id_match else None
+                    json_msg_id = str(payload.get("msg_id") or "").strip() or None
                     clean_text = clean_meshcom_text(raw_msg)
                     if clean_text:
-                        c.execute("INSERT INTO messages (timestamp, src, dst, text, ack, ack_id) VALUES (?, ?, ?, ?, 0, ?)",
-                                  (now, src, dst, clean_text, ack_id_val))
+                        c.execute("INSERT INTO messages (timestamp, src, dst, text, ack, ack_id, msg_id) VALUES (?, ?, ?, ?, 0, ?, ?)",
+                                  (now, src, dst, clean_text, ack_id_val, json_msg_id))
                         conn.commit()
 
                         origin_call = src.split(",")[0].strip().upper()

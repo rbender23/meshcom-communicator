@@ -57,6 +57,8 @@
     .tg { color: #ffb74d; }
     .broadcast { color: #e57373; }
     .time-col { white-space: nowrap; font-size: 0.85em; color: #aaa; }
+    .ack-relay { color: #90caf9; font-size: 0.95em; margin-left: 8px; cursor: help; font-weight: bold; }
+    .ack-dest { color: #81c784; font-size: 0.95em; margin-left: 8px; cursor: help; font-weight: bold; letter-spacing: -2px; }
     #mapView { display: none; margin-top: 10px; }
     #map { height: 650px; border-radius: 8px; border: 1px solid #333; }
     .leaflet-popup-content-wrapper { background: #222; color: #eee; border: 1px solid #555; }
@@ -94,6 +96,8 @@
     body.light-mode .mention-btn { color: #1565c0; background: #f0f0f0; border: 1px solid #ccc; }
     body.light-mode .mention-btn:hover { background: #1565c0; color: #fff; }
     body.light-mode .path-text, body.light-mode .time-col { color: #777; }
+    body.light-mode .ack-relay { color: #1976d2; }
+    body.light-mode .ack-dest { color: #2e7d32; }
     body.light-mode .leaflet-popup-content-wrapper, body.light-mode .leaflet-popup-tip { background: #fff; color: #222; border-color: #ccc; }
     body.light-mode .marker-label { background: rgba(255, 255, 255, 0.9); color: #222; border-color: #0288d1; }
     body.light-mode .line-tooltip { background: rgba(255, 255, 255, 0.95); color: #222; border-color: #999; }
@@ -408,6 +412,15 @@
       return isIncomingDM || isOutgoingDM;
     }
 
+    function renderAckBadge(ackLevel) {
+      if (ackLevel >= 2) {
+        return '<span class="ack-dest" title="Vom Empfänger bestätigt (End-to-End ACK)">✔✔</span>';
+      } else if (ackLevel === 1) {
+        return '<span class="ack-relay" title="Im Mesh gehört/weitergeleitet (Relay-ACK)">✔</span>';
+      }
+      return '';
+    }
+
     function renderMessages() {
       const filtered = cachedMessages.filter(m => {
         if (currentFilter === 'ALL') return true;
@@ -433,7 +446,7 @@
             <td class="${dstClass}">
               <span style="cursor: pointer; text-decoration: underline dotted;" title="Als Ziel übernehmen" onclick="selectCall('${m.dst}')">${m.dst}</span>
             </td>
-            <td>${m.text}${m.ack ? '<span style="color: #81c784; font-size: 0.95em; margin-left: 8px;" title="ACK empfangen">✔️</span>' : ''}</td>
+            <td>${m.text}${renderAckBadge(m.ack)}</td>
           </tr>`;
       }).join('');
     }
