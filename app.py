@@ -31,11 +31,11 @@ else:
 UDP_BIND_IP = config.get('Network', 'UDP_BIND_IP', fallback="0.0.0.0")
 UDP_PORT = config.getint('Network', 'UDP_PORT', fallback=1799)
 WEB_PORT = config.getint('Network', 'WEB_PORT', fallback=5000)
-NODE_IP = config.get('Network', 'NODE_IP', fallback="192.168.30.174")
+NODE_IP = config.get('Network', 'NODE_IP', fallback="192.168.1.100")
 
-MY_CALL = config.get('Radio', 'MY_CALL', fallback="DO5RBB")
-LOCAL_NODE_CALL = config.get('Radio', 'LOCAL_NODE_CALL', fallback="DO5RBB-12")
-TARGET_TG = config.get('Radio', 'TARGET_TG', fallback="26257")
+MY_CALL = config.get('Radio', 'MY_CALL', fallback="NOCALL")
+LOCAL_NODE_CALL = config.get('Radio', 'LOCAL_NODE_CALL', fallback="NOCALL-1")
+TARGET_TG = config.get('Radio', 'TARGET_TG', fallback="9999")
 
 raw_ui_tgs = config.get('Radio', 'UI_TGS', fallback=TARGET_TG)
 UI_TGS = [t.strip() for t in raw_ui_tgs.split(',') if t.strip()]
@@ -59,6 +59,11 @@ APRS_SYM_REMOTE = config.get('APRS', 'SYM_REMOTE', fallback="/#")
 
 # --- ENDE KONFIGURATION ---
 
+# Offizielle EXTUDP-Rangtabelle (PR #1386): Status -> Rang
+# -2=Abgelehnt (QRT/QTA NOT SENT), -1=Übergeben (warte auf msgid), 0=Kein Status (eingehend),
+# 1=Angenommen (msgid), 2=Relay(0), 3=Gateway/Server(1), 4=Store(4), 5=Aufgegeben(3), 6=Zugestellt(2)
+RANK_BY_STATUS = {0: 2, 1: 3, 4: 4, 3: 5, 2: 6}
+
 HW_ID_MAP = {
     1: "TLORA V2", 2: "TLORA V1", 3: "TLORA V2 1.6", 4: "T-BEAM 1.1",
     5: "T-BEAM-1268", 6: "T-BEAM-0.7", 7: "T-ECHO", 8: "T-DECK",
@@ -75,6 +80,8 @@ app = Flask(__name__)
 last_udp_packets = collections.deque(maxlen=30)
 aprs_upload_cache = {}
 aprs_wx_cache = {}
+ref_lock = threading.Lock()
+ref_counter = 0
 
 
 def get_db_connection():
@@ -102,6 +109,18 @@ def init_db():
         except sqlite3.OperationalError: pass
         try: c.execute("ALTER TABLE messages ADD COLUMN msg_id TEXT")
         except sqlite3.OperationalError: pass
+        try: c.execute("ALTER TABLE messages ADD COLUMN ref TEXT")
+        except sqlite3.OperationalError: pass
+
+        c.execute("""CREATE TABLE IF NOT EXISTS beacons (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            enabled INTEGER DEFAULT 1,
+            days TEXT NOT NULL,
+            send_time TEXT NOT NULL,
+            dst TEXT NOT NULL,
+            text TEXT NOT NULL,
+            last_sent TEXT DEFAULT ''
+        )""")
 
         c.execute("""CREATE TABLE IF NOT EXISTS mheard (
             callsign TEXT PRIMARY KEY,
@@ -145,6 +164,71 @@ def init_db():
         print(f"[DB Init Error] {e}")
 
 
+def generate_ref() -> str:
+    global ref_counter
+    with ref_lock:
+        ref_counter = (ref_counter + 1) % 10000
+        return f"mc-{int(time.time()) % 1000000:06d}-{ref_counter:04d}"
+
+
+def dispatch_message(dst: str, text: str) -> str:
+    """Sendet eine Nachricht mit eindeutiger ref per extUDP und legt sie als 'übergeben' (-1) in der DB an."""
+    ref_val = generate_ref()
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    payload = {"type": "msg", "dst": dst, "msg": text, "ref": ref_val}
+    raw_str = json.dumps(payload, separators=(',', ':'))
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+        c.execute(
+            "INSERT INTO messages (timestamp, src, dst, text, ack, ref) VALUES (?, ?, ?, ?, -1, ?)",
+            (now, LOCAL_NODE_CALL, dst, text, ref_val)
+        )
+        conn.commit()
+    finally:
+        if conn: conn.close()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.sendto(raw_str.encode("utf-8"), (NODE_IP, UDP_PORT))
+
+    last_udp_packets.appendleft({"time": now.split(" ")[1], "ip": f"TX ➔ {NODE_IP}", "raw": raw_str})
+    return ref_val
+
+
+def beacon_scheduler_loop():
+    """Prüft alle 20 Sekunden auf fällige Kalender-Beacons und sendet sie automatisch."""
+    while True:
+        conn = None
+        try:
+            now = datetime.datetime.now()
+            wd = str(now.weekday())  # 0=Mo .. 6=So
+            hm = now.strftime("%H:%M")
+            today_hm = now.strftime("%Y-%m-%d %H:%M")
+
+            conn = get_db_connection()
+            c = conn.cursor()
+            c.execute("SELECT id, days, send_time, dst, text, last_sent FROM beacons WHERE enabled = 1")
+            rows = c.fetchall()
+
+            for bid, days_str, send_time, dst, text, last_sent in rows:
+                day_list = [d.strip() for d in str(days_str).split(",") if d.strip()]
+                if wd in day_list and send_time == hm and last_sent != today_hm:
+                    try:
+                        dispatch_message(dst.strip(), text.strip())
+                        c.execute("UPDATE beacons SET last_sent = ? WHERE id = ?", (today_hm, bid))
+                        conn.commit()
+                        print(f"[Beacon #{bid}] Gesendet an {dst}: {text}")
+                    except Exception as send_err:
+                        print(f"[Beacon #{bid} Fehler] {send_err}")
+        except Exception as e:
+            print(f"[Beacon Scheduler Error] {e}")
+        finally:
+            if conn: conn.close()
+        time.sleep(20)
+
+
 def haversine(lat1, lon1, lat2, lon2):
     if lat1 == 0.0 or lon1 == 0.0 or lat2 == 0.0 or lon2 == 0.0: return -1.0
     R = 6371.0
@@ -157,7 +241,7 @@ def haversine(lat1, lon1, lat2, lon2):
 
 def get_maidenhead(lat, lon):
     try:
-        if lat == 0.0 or lon == 0.0: return "JO30nt"
+        if lat == 0.0 or lon == 0.0: return "AA00aa"
         lon = float(lon) + 180.0
         lat = float(lat) + 90.0
         chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -170,7 +254,7 @@ def get_maidenhead(lat, lon):
         loc += chars[int(lon/5)].lower() + chars[int(lat/2.5)].lower()
         return loc
     except:
-        return "JO30nt"
+        return "AA00aa"
 
 
 def resolve_hardware_name(node_data: dict) -> str:
@@ -483,42 +567,50 @@ def udp_listener():
 
             pkt_type = payload.get("type")
 
-            # Reine msg_id-Quittierungen direkt überspringen
-            if pkt_type == "msgid":
-                continue
-
             conn = get_db_connection()
             c = conn.cursor()
 
-            # Neues JSON-ACK-Format (ab FW 4.40a):
-            # DB-Werte: 0=Kein ACK, 1=Relay(status 0), 2=Gateway(status 1), 3=Empfänger(status 2), 4=Store(status 4), -1=Fehlgeschlagen(status 3)
+            # 1. Quittung der Annahme (msgid) -> ref zuordnen, msg_id eintragen, Rang 1
+            if pkt_type == "msgid":
+                mid = str(payload.get("msg_id") or "").strip().upper()
+                ref_val = str(payload.get("ref") or "").strip()
+                dst_val = str(payload.get("dst") or "").strip().upper()
+                if mid:
+                    updated = False
+                    if ref_val:
+                        c.execute(
+                            "UPDATE messages SET msg_id = ?, ack = MAX(COALESCE(ack, -1), 1) WHERE ref = ?",
+                            (mid, ref_val)
+                        )
+                        updated = (c.rowcount > 0)
+                    if not updated and dst_val:
+                        c.execute(
+                            """SELECT id FROM messages
+                               WHERE ack = -1 AND (msg_id IS NULL OR msg_id = '') AND UPPER(dst) = ?
+                               ORDER BY id ASC LIMIT 1""",
+                            (dst_val,)
+                        )
+                        row = c.fetchone()
+                        if row:
+                            c.execute("UPDATE messages SET msg_id = ?, ack = 1 WHERE id = ?", (mid, row[0]))
+                    conn.commit()
+                continue
+
+            # 2. Neues JSON-ACK-Format (PR #1386) mit strenger Rangregel
             if pkt_type == "ack":
-                ack_msg_id = str(payload.get("msg_id") or "").strip()
+                raw_status = payload.get("status")
+                if not isinstance(raw_status, int) or isinstance(raw_status, bool) or raw_status not in RANK_BY_STATUS:
+                    print(f"[UDP ACK] Ungültiger oder fehlender status verworfen: {raw}")
+                    continue
+
+                ack_msg_id = str(payload.get("msg_id") or "").strip().upper()
                 if ack_msg_id:
-                    try:
-                        status_val = int(payload.get("status", 0))
-                    except (ValueError, TypeError):
-                        status_val = 0
-
-                    c.execute("SELECT ack FROM messages WHERE msg_id = ? ORDER BY id DESC LIMIT 1", (ack_msg_id,))
-                    row = c.fetchone()
-                    current_ack = row[0] if (row and row[0] is not None) else 0
-
-                    new_ack = current_ack
-                    if status_val == 2:
-                        new_ack = 3  # Empfänger-ACK (höchste Priorität)
-                    elif status_val == 4 and current_ack != 3:
-                        new_ack = 4  # Store-and-Forward
-                    elif status_val == 3 and current_ack not in (3, 4):
-                        new_ack = -1  # Fehlgeschlagen
-                    elif status_val == 1 and current_ack in (0, 1, -1):
-                        new_ack = 2  # Gateway-ACK
-                    elif status_val == 0 and current_ack == 0:
-                        new_ack = 1  # Relay-ACK
-
-                    if new_ack != current_ack:
-                        c.execute("UPDATE messages SET ack = ? WHERE msg_id = ?", (new_ack, ack_msg_id))
-                        conn.commit()
+                    new_rank = RANK_BY_STATUS[raw_status]
+                    c.execute(
+                        "UPDATE messages SET ack = MAX(COALESCE(ack, 0), ?) WHERE UPPER(msg_id) = ?",
+                        (new_rank, ack_msg_id)
+                    )
+                    conn.commit()
                 continue
 
             src = payload.get("src", payload.get("from", "Unbekannt"))
@@ -538,35 +630,80 @@ def udp_listener():
                 ack_match = re.match(r"^[\w-]+:ack(\d+)$", raw_msg.strip(), re.IGNORECASE)
                 if ack_match:
                     ack_id = ack_match.group(1)
-                    c.execute("UPDATE messages SET ack = 3 WHERE ack_id = ?", (ack_id,))
+                    c.execute("UPDATE messages SET ack = MAX(COALESCE(ack, 0), 6) WHERE ack_id = ?", (ack_id,))
                     conn.commit()
                 else:
+                    clean_text = clean_meshcom_text(raw_msg)
+
+                    # 3. Überlast-Ablehnung (QRT NOT SENT - ... / QTA NOT SENT - ...) abfangen
+                    rej_match = re.match(r"^(?:QRT|QTA)\s+NOT\s+SENT\s*-\s*(.*)$", clean_text, re.IGNORECASE)
+                    if rej_match:
+                        rej_prefix = rej_match.group(1).strip()
+                        c.execute(
+                            "SELECT id, text FROM messages WHERE ack = -1 ORDER BY id DESC LIMIT 10"
+                        )
+                        for row_id, row_text in c.fetchall():
+                            if not rej_prefix or row_text.startswith(rej_prefix) or rej_prefix.startswith(row_text[:20]):
+                                c.execute("UPDATE messages SET ack = -2 WHERE id = ?", (row_id,))
+                                conn.commit()
+                                break
+                        continue
+
                     msg_id_match = re.search(r"\{(\d+)\}?$", raw_msg.strip())
                     ack_id_val = msg_id_match.group(1) if msg_id_match else None
-                    json_msg_id = str(payload.get("msg_id") or "").strip() or None
-                    clean_text = clean_meshcom_text(raw_msg)
+                    json_msg_id = str(payload.get("msg_id") or "").strip().upper() or None
+
                     if clean_text:
-                        c.execute("INSERT INTO messages (timestamp, src, dst, text, ack, ack_id, msg_id) VALUES (?, ?, ?, ?, 0, ?, ?)",
-                                  (now, src, dst, clean_text, ack_id_val, json_msg_id))
-                        conn.commit()
+                        already_tracked = False
+                        if json_msg_id:
+                            c.execute("SELECT id FROM messages WHERE UPPER(msg_id) = ? LIMIT 1", (json_msg_id,))
+                            existing = c.fetchone()
+                            if existing:
+                                if ack_id_val:
+                                    c.execute("UPDATE messages SET ack_id = ? WHERE id = ?", (ack_id_val, existing[0]))
+                                    conn.commit()
+                                already_tracked = True
 
-                        origin_call = src.split(",")[0].strip().upper()
-                        is_local_gateway = (origin_call == LOCAL_NODE_CALL.upper() or origin_call == MY_CALL.upper())
+                        if not already_tracked:
+                            origin_call = src.split(",")[0].strip().upper()
+                            if origin_call == LOCAL_NODE_CALL.upper():
+                                c.execute(
+                                    """SELECT id FROM messages
+                                       WHERE ack = -1 AND UPPER(dst) = ? AND text = ?
+                                       ORDER BY id DESC LIMIT 1""",
+                                    (dst.upper(), clean_text)
+                                )
+                                open_row = c.fetchone()
+                                if open_row:
+                                    c.execute(
+                                        "UPDATE messages SET msg_id = COALESCE(msg_id, ?), ack_id = COALESCE(ack_id, ?), ack = MAX(ack, 1) WHERE id = ?",
+                                        (json_msg_id, ack_id_val, open_row[0])
+                                    )
+                                    conn.commit()
+                                    already_tracked = True
 
-                        if (not is_local_gateway) or (origin_call == "DO5RBB-44"):
-                            should_alert = False
-                            alert_title = ""
-                            dst_upper = dst.upper()
-                            if dst_upper.startswith(MY_CALL.upper()) or dst_upper == LOCAL_NODE_CALL.upper():
-                                should_alert = True
-                                alert_title = f"MeshCom [DM] {src} ➔ {dst}"
-                            elif MY_CALL.upper() in clean_text.upper():
-                                should_alert = True
-                                alert_title = f"MeshCom [Erwähnung] von {src} (an {dst})"
-                            elif dst in UI_TGS:
-                                should_alert = True
-                                alert_title = f"MeshCom [TG {dst}] von {src}"
-                            if should_alert: send_pushover(alert_title, clean_text)
+                        if not already_tracked:
+                            c.execute("INSERT INTO messages (timestamp, src, dst, text, ack, ack_id, msg_id) VALUES (?, ?, ?, ?, 0, ?, ?)",
+                                      (now, src, dst, clean_text, ack_id_val, json_msg_id))
+                            conn.commit()
+
+                            origin_call = src.split(",")[0].strip().upper()
+                            is_local_gateway = (origin_call == LOCAL_NODE_CALL.upper() or origin_call == MY_CALL.upper())
+
+                            if not is_local_gateway:
+                                should_alert = False
+                                alert_title = ""
+                                dst_upper = dst.upper()
+                                if dst_upper.startswith(MY_CALL.upper()) or dst_upper == LOCAL_NODE_CALL.upper():
+                                    should_alert = True
+                                    alert_title = f"MeshCom [DM] {src} ➔ {dst}"
+                                elif MY_CALL.upper() in clean_text.upper():
+                                    should_alert = True
+                                    alert_title = f"MeshCom [Erwähnung] von {src} (an {dst})"
+                                elif dst in UI_TGS:
+                                    should_alert = True
+                                    alert_title = f"MeshCom [TG {dst}] von {src}"
+                                if should_alert: send_pushover(alert_title, clean_text)
 
             node_list = payload.get("mh") or payload.get("nodes") or payload.get("mheard") or payload.get("list")
             if isinstance(node_list, list):
@@ -591,6 +728,79 @@ def index():
     resp = make_response(render_template("index.html", my_call=MY_CALL, default_tg=TARGET_TG, ui_tgs=UI_TGS, wx_enabled=wx_enabled, aprs_enabled=APRS_ENABLE, aprs_wx_enabled=APRS_WX_ENABLE))
     resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return resp
+
+
+@app.route("/api/beacons", methods=["GET"])
+def api_get_beacons():
+    conn = None
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+        c.execute("SELECT id, enabled, days, send_time, dst, text, last_sent FROM beacons ORDER BY send_time ASC, id ASC")
+        rows = [
+            {"id": r[0], "enabled": bool(r[1]), "days": r[2], "send_time": r[3], "dst": r[4], "text": r[5], "last_sent": r[6] or "-"}
+            for r in c.fetchall()
+        ]
+        return jsonify({"beacons": rows})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+    finally:
+        if conn: conn.close()
+
+
+@app.route("/api/beacons", methods=["POST"])
+def api_add_beacon():
+    data = request.json or {}
+    days = str(data.get("days", "")).strip()
+    send_time = str(data.get("send_time", "")).strip()
+    dst = str(data.get("dst", TARGET_TG)).strip()
+    text = str(data.get("text", "")).strip()
+
+    if not days or not re.match(r"^\d{2}:\d{2}$", send_time) or not dst or not text:
+        return jsonify({"status": "error", "message": "Bitte Wochentage, Uhrzeit (HH:MM), Ziel und Text angeben."}), 400
+    if len(text.encode("utf-8")) > 150:
+        return jsonify({"status": "error", "message": "Text darf maximal 150 UTF-8-Bytes lang sein."}), 400
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+        c.execute("INSERT INTO beacons (enabled, days, send_time, dst, text, last_sent) VALUES (1, ?, ?, ?, ?, '')",
+                  (days, send_time, dst, text))
+        conn.commit()
+        return jsonify({"status": "ok"})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+    finally:
+        if conn: conn.close()
+
+
+@app.route("/api/beacons/<int:bid>/toggle", methods=["POST"])
+def api_toggle_beacon(bid):
+    conn = None
+    try:
+        conn = get_db_connection()
+        conn.execute("UPDATE beacons SET enabled = CASE WHEN enabled = 1 THEN 0 ELSE 1 END WHERE id = ?", (bid,))
+        conn.commit()
+        return jsonify({"status": "ok"})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+    finally:
+        if conn: conn.close()
+
+
+@app.route("/api/beacons/<int:bid>", methods=["DELETE"])
+def api_delete_beacon(bid):
+    conn = None
+    try:
+        conn = get_db_connection()
+        conn.execute("DELETE FROM beacons WHERE id = ?", (bid,))
+        conn.commit()
+        return jsonify({"status": "ok"})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+    finally:
+        if conn: conn.close()
 
 
 @app.route("/api/config", methods=["GET"])
@@ -756,12 +966,7 @@ def send_msg():
     text = data.get("text", "").strip()
     if not text: return jsonify({"status": "error", "message": "Text darf nicht leer sein"}), 400
     try:
-        payload = {"type": "msg", "dst": dst, "msg": text}
-        raw_str = json.dumps(payload)
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.sendto(raw_str.encode("utf-8"), (NODE_IP, UDP_PORT))
-        now_time = datetime.datetime.now().strftime("%H:%M:%S")
-        last_udp_packets.appendleft({"time": now_time, "ip": f"TX ➔ {NODE_IP}", "raw": raw_str})
+        dispatch_message(dst, text)
         return jsonify({"status": "ok"})
     except Exception as e: return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -777,7 +982,7 @@ def get_wx():
             except: pass
         return "k.A."
         
-    my_locator = "JO30nt"
+    my_locator = "AA00aa"
     try:
         conn = get_db_connection()
         c = conn.cursor()
@@ -800,7 +1005,7 @@ def get_wx():
         rain_day = get_val(raw_text, "dailyrainmm", 1)
         rain_week = get_val(raw_text, "weeklyrainmm", 1)
         
-        wx_text = f"WX {my_locator} (https://wetter.r-bender.de) 🌡️{temp}°C 💧{hum}% 💨{wind}km/h (Böen {gust}) 📉{press}hPa ☔Tag:{rain_day}mm/Wo:{rain_week}mm"
+        wx_text = f"WX {my_locator} 🌡️{temp}°C 💧{hum}% 💨{wind}km/h (Böen {gust}) 📉{press}hPa ☔Tag:{rain_day}mm/Wo:{rain_week}mm"
         
         return jsonify({"status": "ok", "text": wx_text})
     except Exception as e: return jsonify({"status": "error", "message": f"Fehler beim Abruf: {str(e)}"}), 500
@@ -810,4 +1015,5 @@ if __name__ == "__main__":
     init_db()
     threading.Thread(target=udp_listener, daemon=True).start()
     threading.Thread(target=aprs_wx_listener_loop, daemon=True).start()
+    threading.Thread(target=beacon_scheduler_loop, daemon=True).start()
     app.run(host=UDP_BIND_IP, port=WEB_PORT, debug=False)
